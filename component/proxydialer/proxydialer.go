@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	N "github.com/metacubex/mihomo/common/net"
+	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
@@ -40,12 +41,22 @@ func (p proxyDialer) DialContext(ctx context.Context, network, address string) (
 		}
 		return N.NewBindPacketConn(pc, currentMeta.UDPAddr()), nil
 	}
+	// The connection that leaves the chain is a tunnel, not a raw TCP socket,
+	// so the warm pool cannot have applied the handshake to it. Consume the
+	// handshake here so the dialer contract still holds for the caller.
+	warm := dialer.WarmHandshakeFromContext(ctx)
+	if warm != nil {
+		ctx = dialer.WithoutWarmHandshake(ctx)
+	}
 	conn, err := p.proxy.DialContext(ctx, currentMeta)
 	if err != nil {
 		return nil, err
 	}
 	if p.statistic {
 		conn = statistic.NewTCPTracker(conn, statistic.DefaultManager, currentMeta, nil, 0, 0, false)
+	}
+	if warm != nil {
+		return warm.Warm(ctx, conn)
 	}
 	return conn, err
 }

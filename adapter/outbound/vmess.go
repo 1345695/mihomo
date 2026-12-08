@@ -12,6 +12,7 @@ import (
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/ech"
 	"github.com/metacubex/mihomo/component/proxydialer"
 	tlsC "github.com/metacubex/mihomo/component/tls"
@@ -345,38 +346,46 @@ func (v *Vmess) streamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 
 func (v *Vmess) streamTLSConn(ctx context.Context, conn net.Conn, isH2 bool) (net.Conn, error) {
 	if v.option.TLS {
-		host, _, _ := net.SplitHostPort(v.addr)
-
-		tlsOpts := mihomoVMess.TLSConfig{
-			Host:              host,
-			SkipCertVerify:    v.option.SkipCertVerify,
-			NameCertVerify:    v.option.NameCertVerify,
-			FingerPrint:       v.option.Fingerprint,
-			Certificate:       v.option.Certificate,
-			PrivateKey:        v.option.PrivateKey,
-			ClientFingerprint: v.option.ClientFingerprint,
-			ECH:               v.echConfig,
-			ShadowTLS:         v.shadowTLSConfig,
-			Restls:            v.restlsConfig,
-			JLS:               v.jlsConfig,
-			Reality:           v.realityConfig,
-			NextProtos:        v.option.ALPN,
-			TLSMirror:         v.option.TLSMirrorOpts.Build(),
-			TLSMirrorDialer:   proxydialer.New(v, false).DialContext,
+		if dialer.IsWarmConn(conn) {
+			return dialer.UnwrapWarmConn(conn), nil
 		}
-
-		if isH2 {
-			tlsOpts.NextProtos = []string{"h2"}
-		}
-
-		if v.option.ServerName != "" {
-			tlsOpts.Host = v.option.ServerName
-		}
-
-		return mihomoVMess.StreamTLSConn(ctx, conn, &tlsOpts)
+		return mihomoVMess.StreamTLSConn(ctx, conn, v.tlsConfig(isH2))
 	}
 
 	return conn, nil
+}
+
+// tlsConfig builds the TLS layer used by the tcp transport.
+func (v *Vmess) tlsConfig(isH2 bool) *mihomoVMess.TLSConfig {
+	host, _, _ := net.SplitHostPort(v.addr)
+
+	tlsOpts := mihomoVMess.TLSConfig{
+		Host:              host,
+		SkipCertVerify:    v.option.SkipCertVerify,
+		NameCertVerify:    v.option.NameCertVerify,
+		FingerPrint:       v.option.Fingerprint,
+		Certificate:       v.option.Certificate,
+		PrivateKey:        v.option.PrivateKey,
+		ClientFingerprint: v.option.ClientFingerprint,
+		ECH:               v.echConfig,
+		ShadowTLS:         v.shadowTLSConfig,
+		Restls:            v.restlsConfig,
+		JLS:               v.jlsConfig,
+		Reality:           v.realityConfig,
+		NextProtos:        v.option.ALPN,
+		TLSMirror:         v.option.TLSMirrorOpts.Build(),
+		TLSMirrorDialer:   proxydialer.New(v, false).DialContext,
+	}
+
+	if isH2 {
+		tlsOpts.NextProtos = []string{"h2"}
+	}
+
+	if v.option.ServerName != "" {
+		tlsOpts.Host = v.option.ServerName
+	}
+
+	return &tlsOpts
 }
 
 func (v *Vmess) dialContext(ctx context.Context) (c net.Conn, err error) {
@@ -397,6 +406,12 @@ func (v *Vmess) dialContext(ctx context.Context) (c net.Conn, err error) {
 			return nil, err
 		}
 		return c, nil
+	case "", "tcp":
+		if v.option.TLS {
+			// default tcp network: let the warm pool complete the TLS
+			// handshake on the connection, pre-dialed or not.
+			ctx = withTLSWarmHandshake(ctx, v.tlsConfig(false))
+		}
 	default:
 	}
 	return v.dialer.DialContext(ctx, "tcp", v.addr)

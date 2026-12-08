@@ -10,6 +10,7 @@ import (
 
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/ech"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
@@ -150,31 +151,45 @@ func (t *Trojan) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.
 	default:
 		// default tcp network
 		// handle TLS
-		alpn := trojan.DefaultALPN
-		if t.option.ALPN != nil { // structure's Decode will ensure value not nil when input has value even it was set an empty array
-			alpn = t.option.ALPN
-		}
-		c, err = vmess.StreamTLSConn(ctx, c, &vmess.TLSConfig{
-			Host:              t.option.SNI,
-			SkipCertVerify:    t.option.SkipCertVerify,
-			NameCertVerify:    t.option.NameCertVerify,
-			FingerPrint:       t.option.Fingerprint,
-			Certificate:       t.option.Certificate,
-			PrivateKey:        t.option.PrivateKey,
-			ClientFingerprint: t.option.ClientFingerprint,
-			NextProtos:        alpn,
-			ECH:               t.echConfig,
-			ShadowTLS:         t.shadowTLSConfig,
-			Restls:            t.restlsConfig,
-			JLS:               t.jlsConfig,
-			Reality:           t.realityConfig,
-		})
+		c, err = t.streamTLSConn(ctx, c)
 	}
 	if err != nil {
 		return nil, err
 	}
 
 	return t.streamConnContext(ctx, c, metadata)
+}
+
+// tlsConfig builds the TLS layer used on the default tcp network.
+func (t *Trojan) tlsConfig() *vmess.TLSConfig {
+	alpn := trojan.DefaultALPN
+	if t.option.ALPN != nil { // structure's Decode will ensure value not nil when input has value even it was set an empty array
+		alpn = t.option.ALPN
+	}
+	return &vmess.TLSConfig{
+		Host:              t.option.SNI,
+		SkipCertVerify:    t.option.SkipCertVerify,
+		NameCertVerify:    t.option.NameCertVerify,
+		FingerPrint:       t.option.Fingerprint,
+		Certificate:       t.option.Certificate,
+		PrivateKey:        t.option.PrivateKey,
+		ClientFingerprint: t.option.ClientFingerprint,
+		NextProtos:        alpn,
+		ECH:               t.echConfig,
+		ShadowTLS:         t.shadowTLSConfig,
+		Restls:            t.restlsConfig,
+		JLS:               t.jlsConfig,
+		Reality:           t.realityConfig,
+	}
+}
+
+// streamTLSConn wraps conn with TLS, unless the dialer's warm pool has
+// already completed the handshake on it.
+func (t *Trojan) streamTLSConn(ctx context.Context, c net.Conn) (net.Conn, error) {
+	if dialer.IsWarmConn(c) {
+		return dialer.UnwrapWarmConn(c), nil
+	}
+	return vmess.StreamTLSConn(ctx, c, t.tlsConfig())
 }
 
 func (t *Trojan) streamConnContext(ctx context.Context, c net.Conn, metadata *C.Metadata) (_ net.Conn, err error) {
@@ -211,7 +226,11 @@ func (t *Trojan) dialContext(ctx context.Context) (c net.Conn, err error) {
 	switch t.option.Network {
 	case "grpc": // gun transport
 		return t.gunClient.Dial()
+	case "ws":
 	default:
+		// default tcp network: let the warm pool complete the TLS handshake
+		// on the connection, pre-dialed or not.
+		ctx = withTLSWarmHandshake(ctx, t.tlsConfig())
 	}
 	return t.dialer.DialContext(ctx, "tcp", t.addr)
 }
