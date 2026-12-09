@@ -14,6 +14,7 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/common/xsync"
 	"github.com/metacubex/mihomo/component/ca"
+	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
 
@@ -207,7 +208,10 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 	}
 
 	start := time.Now()
-	instance, err := p.DialContext(ctx, &addr)
+	// A delay test must dial the server itself: the warm pool would hand out
+	// a pre-established connection and hide the setup latency being measured,
+	// and its pre-dials would multiply the connections a probe opens.
+	instance, err := p.DialContext(dialer.WithoutWarmPool(ctx), &addr)
 	if err != nil {
 		return
 	}

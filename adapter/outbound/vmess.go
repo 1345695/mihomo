@@ -12,7 +12,6 @@ import (
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
-	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/ech"
 	"github.com/metacubex/mihomo/component/proxydialer"
 	tlsC "github.com/metacubex/mihomo/component/tls"
@@ -346,9 +345,6 @@ func (v *Vmess) streamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 
 func (v *Vmess) streamTLSConn(ctx context.Context, conn net.Conn, isH2 bool) (net.Conn, error) {
 	if v.option.TLS {
-		if dialer.IsWarmConn(conn) {
-			return dialer.UnwrapWarmConn(conn), nil
-		}
 		return mihomoVMess.StreamTLSConn(ctx, conn, v.tlsConfig(isH2))
 	}
 
@@ -407,11 +403,6 @@ func (v *Vmess) dialContext(ctx context.Context) (c net.Conn, err error) {
 		}
 		return c, nil
 	case "", "tcp":
-		if v.option.TLS {
-			// default tcp network: let the warm pool complete the TLS
-			// handshake on the connection, pre-dialed or not.
-			ctx = withTLSWarmHandshake(ctx, v.tlsConfig(false))
-		}
 	default:
 	}
 	return v.dialer.DialContext(ctx, "tcp", v.addr)

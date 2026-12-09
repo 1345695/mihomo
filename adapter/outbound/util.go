@@ -3,18 +3,13 @@ package outbound
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
 
-	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/resolver"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/transport/socks5"
-	"github.com/metacubex/mihomo/transport/vmess"
 )
 
 func serializesSocksAddr(metadata *C.Metadata) []byte {
@@ -80,40 +75,4 @@ func safeConnClose(c net.Conn, err error) {
 	if err != nil && c != nil {
 		_ = c.Close()
 	}
-}
-
-// withTLSWarmHandshake attaches the TLS layer of cfg to the dial context, so
-// the dialer's warm pool completes the handshake on every connection it
-// establishes for the dial, including the pre-dialed ones. The connection a
-// dial returns then carries the dialer.IsWarmConn marker and the TLS stage
-// must not run again on it.
-//
-// Handshake modes that run their own stateful handshake or dial again while
-// handshaking (ShadowTLS, Restls, JLS, REALITY, TLSMirror) are left to the
-// stream stage and are not pre-warmed.
-func withTLSWarmHandshake(ctx context.Context, cfg *vmess.TLSConfig) context.Context {
-	if cfg == nil || cfg.ShadowTLS != nil || cfg.Restls != nil || cfg.JLS != nil || cfg.Reality != nil || cfg.TLSMirror != nil {
-		return ctx
-	}
-	return dialer.WithWarmHandshake(ctx, tlsWarmKey(cfg), func(ctx context.Context, conn net.Conn) (net.Conn, error) {
-		return vmess.StreamTLSConn(ctx, conn, cfg)
-	})
-}
-
-// tlsWarmKey fingerprints the TLS configuration so that connections warmed
-// with different configurations are never handed out to each other.
-func tlsWarmKey(cfg *vmess.TLSConfig) string {
-	sum := sha256.New()
-	fmt.Fprintf(sum, "%s\x00%t\x00%s\x00%s\x00%s\x00%s\x00%s\x00%v\x00%p",
-		cfg.Host,
-		cfg.SkipCertVerify,
-		cfg.NameCertVerify,
-		cfg.FingerPrint,
-		cfg.Certificate,
-		cfg.PrivateKey,
-		cfg.ClientFingerprint,
-		cfg.NextProtos,
-		cfg.ECH,
-	)
-	return hex.EncodeToString(sum.Sum(nil)[:8])
 }

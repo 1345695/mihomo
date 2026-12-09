@@ -10,7 +10,6 @@ import (
 
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/ca"
-	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/ech"
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	C "github.com/metacubex/mihomo/constant"
@@ -183,12 +182,8 @@ func (t *Trojan) tlsConfig() *vmess.TLSConfig {
 	}
 }
 
-// streamTLSConn wraps conn with TLS, unless the dialer's warm pool has
-// already completed the handshake on it.
+// streamTLSConn wraps conn with TLS.
 func (t *Trojan) streamTLSConn(ctx context.Context, c net.Conn) (net.Conn, error) {
-	if dialer.IsWarmConn(c) {
-		return dialer.UnwrapWarmConn(c), nil
-	}
 	return vmess.StreamTLSConn(ctx, c, t.tlsConfig())
 }
 
@@ -226,11 +221,6 @@ func (t *Trojan) dialContext(ctx context.Context) (c net.Conn, err error) {
 	switch t.option.Network {
 	case "grpc": // gun transport
 		return t.gunClient.Dial()
-	case "ws":
-	default:
-		// default tcp network: let the warm pool complete the TLS handshake
-		// on the connection, pre-dialed or not.
-		ctx = withTLSWarmHandshake(ctx, t.tlsConfig())
 	}
 	return t.dialer.DialContext(ctx, "tcp", t.addr)
 }

@@ -58,21 +58,15 @@ func DialContext(ctx context.Context, network, address string, options ...Option
 
 // dialTCPContext dials a TCP destination through the warm pool: a dial takes
 // a pre-established connection when one is parked for this destination, and
-// the pool replenishes itself in the background. When a warm handshake is
-// attached to ctx (see WithWarmHandshake), every connection the pool builds
-// for this dial is left handshaken, including the pre-dialed ones.
+// the pool replenishes itself in the background.
 func dialTCPContext(ctx context.Context, network, address string, opt option) (net.Conn, error) {
-	warm := WarmHandshakeFromContext(ctx)
 	pool := defaultTCPPool()
 	// Custom net dialers (tunnel stacks, nested transports) are never pooled:
 	// like xray, only plain system dials are pre-warmed, so the pool cannot
-	// touch connections it does not own. The warm handshake still applies.
-	if pool.cfg.size <= 0 || opt.netDialer != nil {
-		conn, err := dialDirectContext(ctx, network, address, opt)
-		if err != nil {
-			return nil, err
-		}
-		return runWarm(ctx, warm, conn)
+	// touch connections it does not own. Dials marked with WithoutWarmPool
+	// (health checks, delay tests) also dial directly.
+	if pool.cfg.size <= 0 || opt.netDialer != nil || warmPoolBypassed(ctx) {
+		return dialDirectContext(ctx, network, address, opt)
 	}
 	dialFn := func(dialCtx context.Context) (net.Conn, error) {
 		return dialDirectContext(dialCtx, network, address, opt)
@@ -81,9 +75,8 @@ func dialTCPContext(ctx context.Context, network, address string, opt option) (n
 		network: network,
 		address: address,
 		opt:     optionKey(opt),
-		warm:    warmKeyOf(warm),
 	}
-	return pool.acquire(ctx, key, dialFn, warm)
+	return pool.acquire(ctx, key, dialFn)
 }
 
 // dialDirectContext resolves address and dials it as usual, without the warm
