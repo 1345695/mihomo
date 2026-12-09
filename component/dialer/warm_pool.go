@@ -26,6 +26,16 @@ import (
 // read: if the peer closes it (or sends unsolicited data) while it is idle,
 // the connection is dropped and replaced instead of being handed to a dial.
 //
+// While a connection is parked, the pool also shortens the TCP keep-alive
+// schedule on its socket: a peer that vanishes without a FIN/RST (NAT entry
+// expiry, firewall blackhole) then makes the watchdog read fail within
+// seconds, so the connection is dropped instead of being handed out. The
+// regular schedule is restored when the connection is handed out.
+//
+// Lazy dials (TCP Fast Open defers the dial to the first write) are completed
+// before a connection is parked: early data has no value once a connection is
+// pooled, and the watchdog cannot inspect an unconnected socket.
+//
 // Callers can attach a warm handshake (a TLS handshake, for example) to the
 // dial context with WithWarmHandshake: the pool then completes it on every
 // connection it establishes, including the pre-dialed ones, so a request can
@@ -264,6 +274,12 @@ type tcpPooledConn struct {
 	conn    net.Conn
 	created time.Time
 
+	// tcp is the socket under conn while the shortened keep-alive schedule is
+	// armed on it; nil when the socket cannot be reached or keep-alive is
+	// disabled. take() restores the regular schedule before handing the
+	// connection out.
+	tcp *net.TCPConn
+
 	// verdict receives the watchdog result once it stopped reading: nil means
 	// the connection is still open and silent, anything else means it must not
 	// be handed out.
@@ -274,10 +290,30 @@ func newTCPPooledConn(conn net.Conn, now time.Time) *tcpPooledConn {
 	pc := &tcpPooledConn{
 		conn:    conn,
 		created: now,
+		tcp:     armParkedKeepAlive(conn),
 		verdict: make(chan error, 1),
 	}
 	go pc.watch()
 	return pc
+}
+
+// underlyingTCPConn returns the TCP socket under conn, unwrapping the layers
+// the pool can park (TLS/uTLS connections and the TFO lazy dialer). It returns
+// nil when the socket is not reachable.
+func underlyingTCPConn(conn net.Conn) *net.TCPConn {
+	for i := 0; i < 4 && conn != nil; i++ {
+		switch c := conn.(type) {
+		case *net.TCPConn:
+			return c
+		case *tfoConn:
+			conn = c.Conn
+		case interface{ NetConn() net.Conn }:
+			conn = c.NetConn()
+		default:
+			return nil
+		}
+	}
+	return nil
 }
 
 // watch blocks on the connection so that a peer close (FIN/RST) or an
@@ -322,6 +358,7 @@ func (pc *tcpPooledConn) take() bool {
 		pc.conn.Close()
 		return false
 	}
+	restoreParkedKeepAlive(pc.tcp)
 	return true
 }
 
@@ -621,6 +658,15 @@ func (p *tcpConnPool) refill(e *tcpPoolEntry) {
 		dialCtx, cancel := context.WithTimeout(ctx, p.cfg.dialTimeout)
 		conn, err := dialFn(dialCtx)
 		if err == nil {
+			// A TFO connection dials lazily on its first write. A parked
+			// connection must be established for the watchdog to inspect it,
+			// and early data has no value once a connection is pooled, so the
+			// dial is completed here instead.
+			if tfo, ok := conn.(*tfoConn); ok && tfo.Conn == nil {
+				err = tfo.Dial(nil)
+			}
+		}
+		if err == nil {
 			// The handshake runs before the deadline is released so that the
 			// parked connection is already usable by the transport. The park
 			// keeps the handshaken connection itself; the warm marker is added
@@ -630,6 +676,9 @@ func (p *tcpConnPool) refill(e *tcpPoolEntry) {
 		}
 		cancel()
 		if err != nil {
+			if conn != nil {
+				_ = conn.Close()
+			}
 			log.Debugln("[TCP Pool] pre-dial to %s failed: %s", e.key.address, err.Error())
 			e.mu.Lock()
 			// Back off so an unreachable destination is not dialed again on

@@ -745,3 +745,168 @@ func (p *tcpConnPool) entryCount() int {
 	defer p.mu.Unlock()
 	return len(p.entries)
 }
+
+// TestTCPPoolConnectsLazyDialConns checks that a lazily dialed connection (TFO
+// defers the dial to the first write) is established before it is parked, so
+// the watchdog can inspect it and a hit hands out a usable socket. The
+// connection the caller receives directly must stay lazy to keep early data.
+func TestTCPPoolConnectsLazyDialConns(t *testing.T) {
+	listener, err := stdnet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			c, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func(c stdnet.Conn) {
+				io.Copy(c, c)
+				c.Close()
+			}(c)
+		}
+	}()
+
+	dialFn := func(ctx context.Context) (stdnet.Conn, error) {
+		dialCtx, cancel := context.WithTimeout(ctx, time.Second)
+		return &tfoConn{
+			dialed: make(chan bool, 1),
+			cancel: cancel,
+			ctx:    dialCtx,
+			dialFn: func(ctx context.Context, earlyData []byte) (stdnet.Conn, error) {
+				var d stdnet.Dialer
+				c, err := d.DialContext(ctx, "tcp", listener.Addr().String())
+				if err != nil {
+					return nil, err
+				}
+				if len(earlyData) > 0 {
+					if _, err := c.Write(earlyData); err != nil {
+						c.Close()
+						return nil, err
+					}
+				}
+				return c, nil
+			},
+		}, nil
+	}
+
+	p := newTestTCPPool()
+	defer p.shutdown()
+	key := tcpPoolKey{network: "tcp", address: listener.Addr().String()}
+
+	conn, err := p.acquire(context.Background(), key, dialFn, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tc, ok := conn.(*tfoConn); !ok || tc.Conn != nil {
+		t.Fatalf("caller conn = %T, want a still lazy *tfoConn", conn)
+	}
+	echo := func(c stdnet.Conn, want string) {
+		t.Helper()
+		if _, err := c.Write([]byte(want)); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		buf := make([]byte, len(want))
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := io.ReadFull(c, buf); err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if string(buf) != want {
+			t.Fatalf("echo = %q, want %q", buf, want)
+		}
+	}
+	echo(conn, "ping")
+	conn.Close()
+
+	waitFor(t, "5 parked connections", func() bool {
+		return p.counters.refills.Load() >= 5
+	})
+
+	p.mu.Lock()
+	entry := p.entries[key]
+	p.mu.Unlock()
+	if entry == nil {
+		t.Fatal("pool entry missing")
+	}
+	entry.mu.Lock()
+	idle := append([]*tcpPooledConn(nil), entry.idle...)
+	entry.mu.Unlock()
+	if len(idle) == 0 {
+		t.Fatal("no parked connections")
+	}
+	for _, pc := range idle {
+		tc, ok := pc.conn.(*tfoConn)
+		if !ok {
+			t.Fatalf("parked conn = %T, want *tfoConn", pc.conn)
+		}
+		if tc.Conn == nil {
+			t.Fatal("a lazy connection was parked without being dialed")
+		}
+		if pc.tcp == nil {
+			t.Fatal("parked connection has no keep-alive armed")
+		}
+	}
+
+	reused, err := p.acquire(context.Background(), key, dialFn, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := p.counters.hits.Load(); got != 1 {
+		t.Fatalf("hits = %d, want 1", got)
+	}
+	echo(reused, "pong")
+	reused.Close()
+}
+
+// TestUnderlyingTCPConnUnwrapsLayers checks that the keep-alive arming reaches
+// the socket under the wrappers the pool can park.
+func TestUnderlyingTCPConnUnwrapsLayers(t *testing.T) {
+	listener, err := stdnet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			c, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+
+	raw, err := stdnet.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+
+	tcp, ok := raw.(*stdnet.TCPConn)
+	if !ok {
+		t.Fatalf("raw conn = %T, want *net.TCPConn", raw)
+	}
+	if got := underlyingTCPConn(raw); got != tcp {
+		t.Fatalf("plain conn: got %v, want %v", got, tcp)
+	}
+	tlsConn := tls.Client(raw, &tls.Config{InsecureSkipVerify: true}) // test certificate, no handshake needed
+	if got := underlyingTCPConn(tlsConn); got != tcp {
+		t.Fatalf("tls conn: got %v, want %v", got, tcp)
+	}
+	if got := underlyingTCPConn(&tfoConn{Conn: raw}); got != tcp {
+		t.Fatalf("tfo conn: got %v, want %v", got, tcp)
+	}
+
+	lazy := &tfoConn{}
+	if got := underlyingTCPConn(lazy); got != nil {
+		t.Fatalf("lazy tfo conn: got %v, want nil", got)
+	}
+	pipeClient, pipePeer := stdnet.Pipe()
+	defer pipeClient.Close()
+	defer pipePeer.Close()
+	if got := underlyingTCPConn(pipeClient); got != nil {
+		t.Fatalf("pipe conn: got %v, want nil", got)
+	}
+}
