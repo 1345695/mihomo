@@ -1,6 +1,6 @@
 module github.com/metacubex/mihomo
 
-go 1.20
+go 1.27.5
 
 require (
 	github.com/bahlo/generic-list-go v0.2.0
