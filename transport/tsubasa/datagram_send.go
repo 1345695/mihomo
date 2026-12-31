@@ -12,6 +12,7 @@ const (
 
 type datagramEncoder struct {
 	sourceWindow
+	parity               fecParity
 	starts               [3]uint64
 	last, calculated     time.Time
 	gap                  time.Duration
@@ -62,7 +63,11 @@ func (e *datagramEncoder) budget(m lossModel, long float64) {
 }
 
 func (e *datagramEncoder) encode(last uint64, count int, share, reads float64) []byte {
-	if count < 1 || e.get(last) == nil {
+	if count < 1 {
+		return nil
+	}
+	latest := e.get(last)
+	if latest == nil {
 		return nil
 	}
 	if last != e.coded {
@@ -70,20 +75,35 @@ func (e *datagramEncoder) encode(last uint64, count int, share, reads float64) [
 	}
 	code := sourcePattern(count, int(last-e.first)+1, share, reads) | e.seed&seedMask
 	e.seed++
-	b := be.AppendUint16(be.AppendUint16([]byte{frameRepair}, uint16(last)), code)
-	product, _ := fecTables()
+	// The newest packet is always selected. Older ones can still grow the symbol.
+	b := make([]byte, 1, repairHeaderSize+symbolLengthSize+cap(latest.body))
+	b[0] = frameRepair
+	b = be.AppendUint16(be.AppendUint16(b, uint16(last)), code)
+	b = b[:cap(b)]
+	sum := fecTables().startSum(&e.parity, b[repairHeaderSize:], len(latest.body))
 	selectSources(uint16(last), code, func(back uint64, scale byte) {
-		data := e.get(last - back).body
-		b = extendSymbol(b, repairHeaderSize+symbolLengthSize+len(data))
-		addSymbol(b[repairHeaderSize:], data, &product[scale])
+		b = sum.addSource(b, repairHeaderSize, e.get(last-back), scale)
 	})
-	return b
+	sum.finish()
+	return b[:repairHeaderSize+symbolLengthSize+sum.width]
 }
 
 func (e *datagramEncoder) emitRepair(s *session, last uint64, count int, share, reads float64, now time.Time) bool {
 	b := e.encode(last, max(1, count), share, reads)
-	if b == nil || !s.emit(b) {
+	if b == nil {
 		return false
+	}
+	if len(b)+s.wire.overhead() > s.deliveryMTU() {
+		// The path shrank after these symbols went out. Reusing the
+		// same window would keep producing undeliverable repairs.
+		e.first = last + 1
+		return false
+	}
+	if !s.emit(b) {
+		return false
+	}
+	if last+1 != e.next {
+		return true // an older NACK does not protect the current tail
 	}
 	for len(e.repairs) > 0 && now.Sub(e.repairs[0].at) > udpSoon+stripePause {
 		e.repairs = e.repairs[1:]

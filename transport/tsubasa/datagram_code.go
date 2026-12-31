@@ -25,7 +25,25 @@ type slidingFEC struct {
 
 type codedSource struct {
 	at   time.Time
-	body []byte
+	body []byte // original length, zero-padded through cap
+}
+
+func cloneSource(b []byte) []byte {
+	p := make([]byte, len(b), sourceCapacity(len(b)))
+	copy(p, b)
+	return p
+}
+
+// A window can contain sources wider than the current symbol. Finish the
+// old length contribution before growing the backing buffer and rebinding it.
+func (s *symbolSum) addSource(b []byte, header int, x *codedSource, scale byte) []byte {
+	if len(x.body) > s.width {
+		s.finish()
+		b = extendSymbol(b, header+symbolLengthSize+cap(x.body))
+		*s = s.code.startSum(s.parity, b[header:], len(x.body))
+	}
+	s.add(x.body[:cap(x.body)], len(x.body), scale)
+	return b
 }
 
 // The sender and receiver retain numbered slots for the same amount of
@@ -42,6 +60,7 @@ func (w *sourceWindow) get(n uint64) *codedSource {
 	return &w.slots[n%uint64(len(w.slots))]
 }
 
+// push takes ownership of body, including any room for padding.
 func (w *sourceWindow) push(body []byte, now time.Time) uint64 {
 	n := w.next
 	if len(w.slots) == 0 {
@@ -58,6 +77,8 @@ func (w *sourceWindow) push(body []byte, now time.Time) uint64 {
 		}
 	}
 	w.next++
+	size := sourceCapacity(len(body))
+	body = extendSymbol(body, size)[:len(body):size]
 	*w.get(n) = codedSource{now, body}
 	return n
 }
@@ -118,8 +139,15 @@ func selectSources(last, code uint16, visit func(back uint64, scale byte)) {
 	shift := (code >> seedBits) & maxStrideShift
 	span := sourceCount(code)
 	recent := min(recentSources, span)
+	if shift == 0 {
+		// Every group has one member. No random draws are needed to select it.
+		recent = span
+	}
 	groups := (span - recent) >> shift
-	c := coefficients(repairSeed(uint32(last), int(code)), recent+2*groups, false)
+	// Each extra draw selects from at least two sources, so the
+	// coefficients and draws together fit in span bytes.
+	var row [maxFECGroup]byte
+	c := coefficients(repairSeed(uint32(last), int(code)), row[:recent+2*groups], false)
 	for i, x := range c[:recent] {
 		visit(uint64(i), x)
 	}
