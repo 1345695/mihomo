@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -23,21 +22,9 @@ import (
 	tlsC "github.com/metacubex/mihomo/component/tls"
 	"github.com/metacubex/mihomo/log"
 
-	"github.com/gobwas/ws"
-	"github.com/gobwas/ws/wsutil"
 	"github.com/metacubex/http"
-	"github.com/metacubex/randv2"
 	"github.com/metacubex/tls"
 )
-
-type websocketConn struct {
-	net.Conn
-	state          ws.State
-	reader         *wsutil.Reader
-	controlHandler wsutil.FrameHandlerFunc
-
-	rawWriter N.ExtendedWriter
-}
 
 type websocketWithEarlyDataConn struct {
 	conn     N.ExtendedConn
@@ -47,6 +34,8 @@ type websocketWithEarlyDataConn struct {
 	ctx      context.Context
 	config   *WebsocketConfig
 }
+
+var _ N.ExtendedConn = (*websocketWithEarlyDataConn)(nil)
 
 type WebsocketConfig struct {
 	Host                     string
@@ -61,117 +50,6 @@ type WebsocketConfig struct {
 	ClientFingerprint        string
 	V2rayHttpUpgrade         bool
 	V2rayHttpUpgradeFastOpen bool
-}
-
-// Read implements net.Conn.Read()
-// modify from gobwas/ws/wsutil.readData
-func (wsc *websocketConn) Read(b []byte) (n int, err error) {
-	defer func() { // avoid gobwas/ws pbytes.GetLen panic
-		if value := recover(); value != nil {
-			err = fmt.Errorf("websocket error: %s", value)
-		}
-	}()
-	var header ws.Header
-	for {
-		n, err = wsc.reader.Read(b)
-		// in gobwas/ws: "The error is io.EOF only if all of message bytes were read."
-		// but maybe next frame still have data, so drop it
-		if errors.Is(err, io.EOF) {
-			err = nil
-		}
-		if !errors.Is(err, wsutil.ErrNoFrameAdvance) {
-			return
-		}
-		header, err = wsc.reader.NextFrame()
-		if err != nil {
-			return
-		}
-		if header.OpCode.IsControl() {
-			err = wsc.controlHandler(header, wsc.reader)
-			if err != nil {
-				return
-			}
-			continue
-		}
-		if header.OpCode&(ws.OpBinary|ws.OpText) == 0 {
-			err = wsc.reader.Discard()
-			if err != nil {
-				return
-			}
-			continue
-		}
-	}
-}
-
-// Write implements io.Writer.
-func (wsc *websocketConn) Write(b []byte) (n int, err error) {
-	err = wsutil.WriteMessage(wsc.Conn, wsc.state, ws.OpBinary, b)
-	if err != nil {
-		return
-	}
-	n = len(b)
-	return
-}
-
-func (wsc *websocketConn) WriteBuffer(buffer *buf.Buffer) error {
-	var payloadBitLength int
-	dataLen := buffer.Len()
-	data := buffer.Bytes()
-	if dataLen < 126 {
-		payloadBitLength = 1
-	} else if dataLen < 65536 {
-		payloadBitLength = 3
-	} else {
-		payloadBitLength = 9
-	}
-
-	var headerLen int
-	headerLen += 1 // FIN / RSV / OPCODE
-	headerLen += payloadBitLength
-	if wsc.state.ClientSide() {
-		headerLen += 4 // MASK KEY
-	}
-
-	header := buffer.ExtendHeader(headerLen)
-	header[0] = byte(ws.OpBinary) | 0x80
-	if wsc.state.ClientSide() {
-		header[1] = 1 << 7
-	} else {
-		header[1] = 0
-	}
-
-	if dataLen < 126 {
-		header[1] |= byte(dataLen)
-	} else if dataLen < 65536 {
-		header[1] |= 126
-		binary.BigEndian.PutUint16(header[2:], uint16(dataLen))
-	} else {
-		header[1] |= 127
-		binary.BigEndian.PutUint64(header[2:], uint64(dataLen))
-	}
-
-	if wsc.state.ClientSide() {
-		maskKey := randv2.Uint32()
-		binary.LittleEndian.PutUint32(header[1+payloadBitLength:], maskKey)
-		N.MaskWebSocket(maskKey, data)
-	}
-
-	return wsc.rawWriter.WriteBuffer(buffer)
-}
-
-func (wsc *websocketConn) FrontHeadroom() int {
-	return 14
-}
-
-func (wsc *websocketConn) Upstream() any {
-	return wsc.Conn
-}
-
-func (wsc *websocketConn) Close() error {
-	_ = wsc.Conn.SetWriteDeadline(time.Now().Add(time.Second * 5))
-	_ = wsutil.WriteMessage(wsc.Conn, wsc.state, ws.OpClose, ws.NewCloseFrameBody(ws.StatusNormalClosure, ""))
-	_ = wsc.Conn.Close()
-	return nil
 }
 
 func (wsedc *websocketWithEarlyDataConn) dial(earlyData []byte) error {
@@ -236,6 +114,15 @@ func (wsedc *websocketWithEarlyDataConn) Read(b []byte) (int, error) {
 		return 0, io.ErrClosedPipe
 	case <-wsedc.dialed:
 		return wsedc.conn.Read(b)
+	}
+}
+
+func (wsedc *websocketWithEarlyDataConn) ReadBuffer(buffer *buf.Buffer) error {
+	select {
+	case <-wsedc.ctx.Done():
+		return io.ErrClosedPipe
+	case <-wsedc.dialed:
+		return wsedc.conn.ReadBuffer(buffer)
 	}
 }
 
@@ -449,7 +336,7 @@ func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig,
 	if err != nil {
 		return nil, err
 	}
-	bufferedConn := N.NewBufferedConn(conn)
+	bufferedConn := N.NewBufferedConnSize(conn, readBufferSize)
 
 	if c.V2rayHttpUpgrade && c.V2rayHttpUpgradeFastOpen {
 		return N.NewEarlyConn(bufferedConn, func() error {
@@ -491,10 +378,8 @@ func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig,
 		}
 	}
 
-	conn = newWebsocketConn(bufferedConn, ws.StateClientSide)
-	// websocketConn can't correct handle ReadDeadline
-	// so call N.NewDeadlineConn to add a safe wrapper
-	return N.NewDeadlineConn(conn), nil
+	conn = newWebsocketConn(conn, bufferedConn.Reader(), true)
+	return conn, nil
 }
 
 func StreamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig) (net.Conn, error) {
@@ -515,23 +400,6 @@ func StreamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig)
 	}
 
 	return streamWebsocketConn(ctx, conn, c, nil)
-}
-
-func newWebsocketConn(conn net.Conn, state ws.State) *websocketConn {
-	controlHandler := wsutil.ControlFrameHandler(conn, state)
-	return &websocketConn{
-		Conn:  conn,
-		state: state,
-		reader: &wsutil.Reader{
-			Source:          conn,
-			State:           state,
-			SkipHeaderCheck: true,
-			CheckUTF8:       false,
-			OnIntermediate:  controlHandler,
-		},
-		controlHandler: controlHandler,
-		rawWriter:      N.NewExtendedWriter(conn),
-	}
 }
 
 var replacer = strings.NewReplacer("+", "-", "/", "_", "=", "")
@@ -589,14 +457,20 @@ func StreamUpgradedWebsocketConn(w http.ResponseWriter, r *http.Request) (net.Co
 		return nil, fmt.Errorf("hijack failed: %w", err)
 	}
 
-	// rw.Writer was flushed, so we only need warp rw.Reader
-	conn = N.WarpConnWithBioReader(conn, rw.Reader)
-
-	if !isRaw {
-		conn = newWebsocketConn(conn, ws.StateServerSide)
-		// websocketConn can't correct handle ReadDeadline
-		// so call N.NewDeadlineConn to add a safe wrapper
-		conn = N.NewDeadlineConn(conn)
+	// rw.Writer was flushed, so we only need wrap rw.Reader
+	if isRaw {
+		conn = N.WarpConnWithBioReader(conn, rw.Reader)
+	} else {
+		// Keep whatever net/http already buffered from the client, then switch
+		// to a full-size reader for the frames.
+		var r io.Reader = conn
+		if n := rw.Reader.Buffered(); n > 0 {
+			if pending, peekErr := rw.Reader.Peek(n); peekErr == nil {
+				r = io.MultiReader(bytes.NewReader(append([]byte(nil), pending...)), conn)
+			}
+		}
+		reader := bufio.NewReaderSize(r, readBufferSize)
+		conn = newWebsocketConn(conn, reader, false)
 	}
 
 	if edBuf := decodeXray0rtt(r.Host, r.Header); len(edBuf) > 0 {

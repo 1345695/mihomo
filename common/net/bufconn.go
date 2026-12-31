@@ -22,6 +22,13 @@ func NewBufferedConn(c net.Conn) *BufferedConn {
 	return &BufferedConn{bufio.NewReader(c), NewExtendedConn(c), false}
 }
 
+func NewBufferedConnSize(c net.Conn, size int) *BufferedConn {
+	if bc, ok := c.(*BufferedConn); ok {
+		return bc
+	}
+	return &BufferedConn{bufio.NewReaderSize(c, size), NewExtendedConn(c), false}
+}
+
 func WarpConnWithBioReader(c net.Conn, br *bufio.Reader) net.Conn {
 	if br != nil && br.Buffered() > 0 {
 		if bc, ok := c.(*BufferedConn); ok && bc.r == br {
